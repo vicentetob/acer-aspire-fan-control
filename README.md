@@ -125,11 +125,23 @@ so you never see a UAC prompt.
 | ⚪ grey | automatic (Acer's stock curve) |
 | 🔴 red | hardware is **not** in the requested state |
 
-The icon does not cache a flag in a file. It polls `GetGamingFanBehavior` every
-5 seconds and compares against what you asked for. If the embedded controller
-drifted, it silently re-applies. If re-applying still doesn't take, it turns red
-and shows the actual modes in the tooltip. The green light is therefore a claim
-about the hardware, not about the script's intent.
+The icon does not cache a flag in a file. It polls `GetGamingFanBehavior` **once
+per second** and compares against what you asked for. If the mode drifted, it
+silently re-applies. If re-applying still doesn't take, it turns red and shows
+the actual modes in the tooltip. The green light is therefore a claim about the
+hardware, not about the script's intent.
+
+Be clear about what that one-second loop is doing, though. On our machine the
+mode can revert on its own after a couple of seconds (see
+[Known issue](#known-issue--modes-do-not-always-stick)), so the loop is racing
+whatever is undoing it. Between a revert and the next re-apply the fan is *not*
+in the mode you asked for, for up to a second at a time. That is a duty cycle,
+not a solid state, and the icon cannot show it at that resolution.
+
+In `Automatico` the tray writes nothing at all — it only reads. Automatic is the
+absence of a command, so imposing it every cycle would stomp on anything set
+from outside, including Acer's own `Fn+F` hotkey. An earlier version did exactly
+that, and it silently invalidated several of our own measurements.
 
 `-Desinstalar` removes the scheduled task.
 
@@ -256,8 +268,11 @@ confirms the new mode, and then it silently falls back.
 - a timeout inside the embedded controller itself for non-`AUTO` modes;
 - something else entirely.
 
-The tray re-applies every second, which *masks* the symptom but does not fix it.
-Treat this as an open question, not a solved problem. If you own one of these
+The tray re-applies once per second, which *masks* the symptom but does not fix
+it — and note the arithmetic: if the mode really drops after ~2 s, a 1 s loop
+only ever restores it *after* it has already fallen. You get most of the airflow,
+most of the time, not a mode that holds. Treat this as an open question, not a
+solved problem. If you own one of these
 machines and can characterise it, a PR or an issue with a timeline would be
 genuinely useful.
 
