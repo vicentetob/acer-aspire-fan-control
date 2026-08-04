@@ -73,6 +73,12 @@ nothing at all, this repo will not help you.
 
 Reports from other models are welcome in the issues, positive or negative.
 
+Only the **A515-57** has been tested. Related machines that share the same
+chassis and fan assembly — the A515-57G, A515-56, A515-54, A515-43, A517-53G,
+and other Aspire 5 variants — are plausible candidates and completely unverified.
+If the command above returns an instance on yours, please open an issue saying
+which model and whether the setters took effect. That is how this list grows.
+
 ## Quick start
 
 Everything needs an **elevated** PowerShell — the Acer WMI provider denies even
