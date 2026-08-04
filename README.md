@@ -7,7 +7,11 @@ doesn't expose it in any UI. You can turn the CPU fan to turbo, or pin it to
 
 Verified working on **Acer Aspire A515-57**, i5-12450H, BIOS V1.33, Windows 11.
 
-![state](https://img.shields.io/badge/status-measured%2C%20not%20theorized-brightgreen)
+![license](https://img.shields.io/badge/license-MIT-blue)
+![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+![language](https://img.shields.io/badge/PowerShell-5.1-5391FE?logo=powershell&logoColor=white)
+![dependencies](https://img.shields.io/badge/dependencies-none-success)
+![status](https://img.shields.io/badge/findings-measured%2C%20not%20theorized-brightgreen)
 
 ---
 
