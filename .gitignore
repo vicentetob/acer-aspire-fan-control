@@ -1,0 +1,4 @@
+# nada de saída de teste ou rascunho no repo
+*.log
+*.tmp
+scratch/
