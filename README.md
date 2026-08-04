@@ -99,6 +99,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler.ps1 auto
 
 ### Tray icon + global hotkey (recommended)
 
+<p align="center">
+  <img src="docs/tray-menu.png" alt="Tray menu showing the three fan modes, with firmware turbo selected" width="420">
+  <img src="docs/tray-tooltip.png" alt="Tooltip reading Cooler TURBO (firmware) next to the orange tray icon" width="300">
+</p>
+
+The icon colour is the mode, and hovering tells you which one without opening
+anything. Above: firmware turbo (orange), selected and confirmed against the
+hardware.
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler-tray.ps1 -Instalar
 ```
