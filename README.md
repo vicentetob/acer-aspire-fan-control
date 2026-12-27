@@ -83,6 +83,41 @@ and other Aspire 5 variants — are plausible candidates and completely unverifi
 If the command above returns an instance on yours, please open an issue saying
 which model and whether the setters took effect. That is how this list grows.
 
+### Diagnose another model before installing the tray
+
+The class can exist even when a particular fan command is rejected. Collect
+this **read-only** report in an elevated Windows PowerShell and attach the JSON
+to your issue:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler.ps1 diagnostico
+# Standalone equivalent (does not depend on the other scripts):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\diagnostico-cooler.ps1
+```
+
+The report tests `GetGamingFanBehavior` with `0x9` (both channels), `0x1`
+(CPU) and `0x8` (GPU), followed by speed and sensor getters. Every probe keeps
+the raw result, firmware status and WMI exception separately, so a failure of
+the first probe does not hide the others. It also records model, BIOS/EC,
+Windows version, method signatures and whether the installed tasks point to
+this copy of the scripts. It collects no serial numbers and changes no tasks,
+services, power settings or fan modes. Review exception messages before
+sharing a report publicly; Windows can include local paths in them.
+
+- If the individual queries work but `0x9` fails, the combined-channel
+  assumption needs to be changed; this is not proof of a missing fan API.
+- If only one channel works, do not assume that two physical fans have the
+  CPU/GPU mapping measured on the A515-57.
+- If all fan behavior probes return a nonzero status, reconnecting WMI does
+  not turn those firmware rejections into success. More model-specific
+  evidence is needed before changing the protocol.
+
+Current reports: [A515-54, issue #1](https://github.com/vicentetob/acer-aspire-fan-control/issues/1)
+has the same unreadable-tray symptom that local recovery addresses, but the
+A515-54 has not been retested here. [A515-58GM, issue #2](https://github.com/vicentetob/acer-aspire-fan-control/issues/2)
+reports `GetGamingFanBehavior(0x9) = 0x1`; its individual-channel results are
+still needed. Neither report establishes the cause on that machine.
+
 ## Quick start
 
 Everything needs an **elevated** PowerShell — the Acer WMI provider denies even
@@ -96,6 +131,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler.ps1 turbo
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler.ps1 max
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cooler.ps1 auto
 ```
+
+### Recovery after a failure
+
+This command is kept in the repository, together with the fan controller. It
+requests administrator access if necessary, stops this project's tray, applies
+CUSTOM 100% to both channels, points the scheduled task at this repository and
+starts the tray again. It checks both modes and both configured speeds over
+four samples. It does not change Acer power profiles.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\recuperar-cooler.ps1
+```
+
+Add `-Diagnosticar` for a read-only check. Results are saved permanently in
+`logs/recuperacao.json` and `logs/diagnostico.json`; the previous task definition
+is backed up there too.
+Neither command depends on a temporary folder or another chat's sandbox.
+`cooler.ps1 status -Json` also returns the configured percentages (not measured
+RPM). A legacy installation in the user's `bin` folder is left intact for
+reference; the repaired scheduled task runs the scripts in this repository.
+If `status` itself fails, use `cooler.ps1 diagnostico` first: recovery requires
+readable fan modes and is not a workaround for an unsupported firmware method.
 
 ### Tray icon + global hotkey (recommended)
 
@@ -120,13 +177,14 @@ so you never see a UAC prompt.
 | Left click | toggle on ↔ auto |
 | `Ctrl+Alt+F` | same, from any application |
 | Right click | pick mode explicitly |
-| 🟢 green | on — CPU pinned 100%, GPU channel turbo |
+| 🟢 green | on — both fan channels in CUSTOM at 100% |
 | 🟠 orange | firmware turbo mode |
 | ⚪ grey | automatic (Acer's stock curve) |
 | 🔴 red | hardware is **not** in the requested state |
 
 The icon does not cache a flag in a file. It polls `GetGamingFanBehavior` **once
-per second** and compares against what you asked for. If the mode drifted, it
+per second** and compares against what you asked for. In maximum mode it also
+checks `GetGamingFanSpeed` for both fans. If the mode or speed drifted, it
 silently re-applies. If re-applying still doesn't take, it turns red and shows
 the actual modes in the tooltip. The green light is therefore a claim about the
 hardware, not about the script's intent.
@@ -185,12 +243,13 @@ Input is the fan bitmap you're asking about.
 |---|---|
 | CPU + GPU turbo | `0x820009` |
 | CPU + GPU auto | `0x410009` |
-| CPU custom | `0x30001` |
+| CPU + GPU custom | `0xC30009` |
 | CPU fan (id 1) at 100% | `0x6401` |
+| GPU fan (id 4) at 100% | `0x6404` |
 
 ---
 
-## Four things that cost us a debugging round each
+## Five things that cost us a debugging round each
 
 These are the reason this repo is worth more than the bit table above.
 
@@ -215,24 +274,44 @@ The getters tolerate the static form. The setters do not.
 Passing `gmInput = 0` returns status `2` — an error — which is easy to misread
 as "the machine has no fan control".
 
-**3. The CPU fan is id `1`, not `0`.**
-`SetGamingFanSpeed` with fan id `0` returns `gmOutput = 1` (failure). Id `1`
-returns `0`.
+**3. Fan ids are the bitmap bit index plus one.**
+CPU is bit 0, so id `1`; the second fan is bit 3, so id `4`. Ids `0`, `2`, `3`
+and `8` all return status `1` (failure), which makes id `1` look like the only
+fan there is. This machine has two.
 
-**4. Order matters when combining CUSTOM with the GPU channel.**
-`0x30001` has a CPU-only bitmap, so it changes the CPU and *leaves the GPU
-channel untouched*. To get maximum airflow you must set both to turbo first, then
-demote only the CPU to custom:
+Speeds above 100 are refused: 110, 127, 200 and 255 each return `gmOutput = 2`
+and the read-back stays at 100. The EC register behind it is a 0–255 byte, but
+this interface will not take you there.
+
+**4. The second fan needs its own CUSTOM, or it stays on a curve.**
+`0x30001` has a CPU-only bitmap, so it pins the CPU fan and leaves the second
+channel wherever it was. We originally worked around that by setting both to
+TURBO first and demoting only the CPU — which is better than the stock curve,
+but TURBO is still a curve, not 100%.
+
+The GPU channel accepts CUSTOM too. Pin both:
 
 ```powershell
-Set 0x820009   # both channels -> TURBO
-Set 0x30001    # CPU -> CUSTOM; GPU stays in the inherited TURBO
-SetSpeed 0x6401 # CPU fan -> 100%
+Set 0x820009    # both channels -> TURBO (the measured starting point)
+Set 0xC30009    # both channels -> CUSTOM
+SetSpeed 0x6401 # CPU fan (id 1) -> 100%
+SetSpeed 0x6404 # second fan (id 4) -> 100%
 ```
 
-Skipping the first line leaves the GPU channel on the stock curve, and the
-result is *audibly* weaker. We found this by ear, then confirmed it by reading
-both mode fields instead of just the CPU one.
+Reading `GetGamingFanBehavior(0x9)` back gives `cpu=3 gpu=3`, and
+`GetGamingFanSpeed(4)` reports 100 where it previously reported 0. Going
+straight from AUTO to both-CUSTOM was never measured, so the TURBO line stays.
+
+**5. `GetCPUOverclockingProfile` answers only a 4-byte `Reserved`, and says no.**
+It is not a `gmInput` method like the fan ones — the signature is
+`Reserved` (uint8 array, in) returning `OCStructure`, `ReturnCode` and
+`ReturnOCProfile`. Every array length except **4** returns
+`0x80041008 WBEM_E_INVALID_PARAMETER`, which looks like the method is absent.
+It is not: with `Reserved[4]` the firmware answers `ReturnCode = 1` and an
+all-zero structure. So the CPU overclocking entry point is reachable on an
+Aspire, but this firmware exposes no profile behind it. **Power limits are not
+here.** PL1/PL2 live in MSR `0x610` and its MMIO mirror at `0xFED159A0`, which
+means a ring-0 tool, not this WMI class.
 
 ---
 
@@ -286,7 +365,8 @@ shut the tray down first.
 - **Only verified on the A515-57.** The `AcerGamingFunction` class exists on many
   Acer machines but the firmware behind it varies. Run `cooler.ps1 status`
   first: if it reads back the modes you set, your machine backs the interface.
-  If the setters return non-zero, yours doesn't — stop there.
+  If a setter returns non-zero, stop writing and collect `cooler.ps1 diagnostico`
+  before drawing a conclusion about model compatibility.
 - **`max` (CUSTOM 100%) is a pinned duty cycle.** If the embedded controller
   resets, it can fall back to the stock curve without telling you. That is
   exactly why the tray icon verifies against the hardware instead of trusting
@@ -295,7 +375,9 @@ shut the tray down first.
 - **`MSAcpi_ThermalZoneTemperature` (TZ00) is a chassis zone**, reading around
   28 °C. It is *not* the CPU die and is useless for validating any of this. Use
   HWiNFO or `status` instead.
-- We never needed NBFC, and there is still no NBFC config for this model.
+- We never needed NBFC for control. It is still useful as a read-only second
+  opinion: it shows both fans separately, which is how you confirm the second
+  channel is real hardware and not a leftover from the Nitro platform.
 - This turns your fan up. It does not raise power limits or overclock anything —
   it removes a thermal ceiling so the CPU can hold its own turbo longer. Noise
   is the trade.

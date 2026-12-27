@@ -2,7 +2,7 @@
   cooler-tray.ps1 - Acer Aspire A515-57
 
   Icone na bandeja + atalho global Ctrl+Alt+F pro cooler.
-    VERDE  = ligado  (CUSTOM 100% cravado no fan da CPU)
+    VERDE  = ligado  (CUSTOM 100% cravado nas DUAS ventoinhas)
     CINZA  = automatico (curva padrao da Acer)
     LARANJA= TURBO do firmware (modo 2, via menu)
     VERMELHO = divergencia: o hardware nao esta no que foi pedido
@@ -10,6 +10,9 @@
   O icone NAO guarda flag em arquivo: ele le o WMI a cada 1s. Se o EC (ou o app
   da Acer) derrubar o modo, ele reaplica antes de tu perceber. Por isso o verde
   e confiavel.
+  Se o hardware insistir em discordar, ele desacelera a reaplicacao pra uma
+  tentativa a cada 5s e fica vermelho - divergencia teimosa nao se resolve
+  escrevendo mais rapido.
 
   Em 'auto' ele NAO escreve nada - so observa. Auto e ausencia de comando, e
   antes essa reescrita a cada ciclo desfazia turbo setado por fora (Fn+F, etc).
@@ -38,11 +41,12 @@ if ($PSVersionTable.PSVersion.Major -ge 6) {
     return
 }
 
-# ---- valores do protocolo (medidos 04/08/2026, ver cooler.ps1) --------------
-$TURBO_CPU_GPU = [uint64]0x820009  # CPU|GPU em TURBO (modo 2)
-$AUTO_CPU_GPU  = [uint64]0x410009  # CPU|GPU em AUTO  (modo 1)
-$CUSTOM_CPU    = [uint64]0x30001   # CPU em CUSTOM    (modo 3)
-$SPEED_CPU_100 = [uint64]0x6401    # fan id 1 (CPU) a 100%
+# ---- valores do protocolo (medidos 04/08 e 15/09/2026, ver cooler.ps1) ------
+$TURBO_CPU_GPU  = [uint64]0x820009  # CPU|GPU em TURBO  (modo 2)
+$AUTO_CPU_GPU   = [uint64]0x410009  # CPU|GPU em AUTO   (modo 1)
+$CUSTOM_CPU_GPU = [uint64]0xC30009  # CPU|GPU em CUSTOM (modo 3)
+$SPEED_CPU_100  = [uint64]0x6401    # fan id 1 (CPU) a 100%
+$SPEED_GPU_100  = [uint64]0x6404    # fan id 4 (GPU) a 100%
 
 function Test-Admin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -138,7 +142,8 @@ public class ConsoleHider {
 
 # ---- WMI -------------------------------------------------------------------
 # Instancia cacheada: com o laco de 1s, refazer o Get-CimInstance a cada chamada
-# custa caro e atrasa a reaplicacao. Se ela morrer, refaz.
+# custa caro e atrasa a reaplicacao. Quem a joga fora quando ela morre e o
+# Invoke-Acer aqui embaixo.
 $script:AcerObj = $null
 function Get-Acer {
     if ($null -eq $script:AcerObj) {
@@ -147,27 +152,67 @@ function Get-Acer {
     $script:AcerObj
 }
 
+function Invoke-Acer([string]$metodo, $entrada) {
+    # A instancia cacheada APODRECE: o provedor ACPI recarrega, o WMI reinicia,
+    # a bandeja sobe no logon segundos depois do WMI e pega uma instancia meio
+    # pronta. MEDIDO em 15/09/2026: depois de um desligamento por bateria fraca
+    # o icone ficou vermelho ate o logon seguinte enquanto um processo NOVO
+    # falava com o hardware de primeira. A causa era so esta: o cache era
+    # preenchido e nunca invalidado. Agora, na falha, descarta e tenta de novo.
+    for ($tentativa = 1; $tentativa -le 2; $tentativa++) {
+        try {
+            $reply = Invoke-CimMethod -InputObject (Get-Acer) -MethodName $metodo `
+                -Arguments @{ gmInput = $entrada }
+            if ($null -eq $reply.gmOutput) { throw "$metodo sem gmOutput; resposta WMI incompleta." }
+            return [uint64]$reply.gmOutput
+        } catch {
+            $script:AcerObj = $null      # forca instancia nova na proxima volta
+            if ($tentativa -eq 2) { throw }
+        }
+    }
+}
+
 function Set-Behavior([uint64]$v) {
-    (Invoke-CimMethod -InputObject (Get-Acer) -MethodName 'SetGamingFanBehavior' -Arguments @{ gmInput = [uint64]$v }).gmOutput
+    $status = Invoke-Acer 'SetGamingFanBehavior' ([uint64]$v)
+    if ($status -ne 0) { throw "SetGamingFanBehavior recusado: status $status" }
 }
 function Set-Speed([uint64]$v) {
-    (Invoke-CimMethod -InputObject (Get-Acer) -MethodName 'SetGamingFanSpeed' -Arguments @{ gmInput = [uint64]$v }).gmOutput
+    $status = Invoke-Acer 'SetGamingFanSpeed' ([uint64]$v)
+    if ($status -ne 0) { throw "SetGamingFanSpeed recusado: status $status" }
 }
 function Get-Modos {
     # bitmap 0x9 = pergunta CPU e GPU. bits 8-9 = modo CPU, bits 14-15 = modo GPU.
     # 1=AUTO 2=TURBO 3=CUSTOM. Devolve @{Cpu=..;Gpu=..} ou $null se falhar.
     try {
-        $v = [uint64](Invoke-CimMethod -InputObject (Get-Acer) -MethodName 'GetGamingFanBehavior' `
-                                       -Arguments @{ gmInput = [uint32]0x9 }).gmOutput
-        if (($v -band 0xFF) -ne 0) { return $null }   # status != 0 = erro
+        $v = Invoke-Acer 'GetGamingFanBehavior' ([uint32]0x9)
+        if (($v -band 0xFF) -ne 0) {
+            $script:ErroLeitura = "WMI status $($v -band 0xFF) (bitmap 0x9); rode diagnostico"
+            return $null
+        }
+        $script:ErroLeitura = $null
         return @{ Cpu = [int](($v -shr 8) -band 0x3); Gpu = [int](($v -shr 14) -band 0x3) }
-    } catch { return $null }
+    } catch {
+        $script:ErroLeitura = 'falha WMI; rode cooler.ps1 diagnostico'
+        return $null
+    }
 }
 
-# O que cada modo deve produzir NOS DOIS canais. O 'max' e a sequencia que ficou
-# audivelmente mais forte no teste de 04/08: CPU em CUSTOM 100% E GPU em TURBO.
+function Test-Maximo {
+    # CUSTOM sozinho nao garante que a velocidade continua em 100%.
+    foreach ($fan in 1, 4) {
+        try {
+            $v = Invoke-Acer 'GetGamingFanSpeed' ([uint32]$fan)
+            if (($v -band 0xFF) -ne 0 -or (($v -shr 8) -band 0xFF) -ne 100) { return $false }
+        } catch { return $false }
+    }
+    return $true
+}
+
+# O que cada modo deve produzir NOS DOIS canais. O 'max' crava as DUAS
+# ventoinhas em CUSTOM 100% - medido 15/09/2026, ver cooler.ps1. Ate entao a
+# segunda ficava no TURBO do firmware, que e uma curva e nao 100%.
 $ESPERADO = @{
-    max   = @{ Cpu = 3; Gpu = 2 }
+    max   = @{ Cpu = 3; Gpu = 3 }
     turbo = @{ Cpu = 2; Gpu = 2 }
     auto  = @{ Cpu = 1; Gpu = 1 }
 }
@@ -175,24 +220,27 @@ $ESPERADO = @{
 function Set-Modo($alvo) {
     switch ($alvo) {
         'max' {
-            # ORDEM IMPORTA: primeiro os dois em TURBO, depois so a CPU vira CUSTOM.
-            # O bitmap do 0x30001 e so-CPU, entao a GPU FICA no turbo herdado.
-            Set-Behavior $TURBO_CPU_GPU | Out-Null
-            Set-Behavior $CUSTOM_CPU    | Out-Null
-            Set-Speed    $SPEED_CPU_100 | Out-Null
+            # O TURBO vem na frente porque foi desse estado que a sequencia foi
+            # medida; do AUTO direto pros dois canais em CUSTOM nunca foi testado.
+            Set-Behavior $TURBO_CPU_GPU  | Out-Null
+            Set-Behavior $CUSTOM_CPU_GPU | Out-Null
+            Set-Speed    $SPEED_CPU_100  | Out-Null
+            Set-Speed    $SPEED_GPU_100  | Out-Null
         }
         'turbo' { Set-Behavior $TURBO_CPU_GPU | Out-Null }
         'auto'  { Set-Behavior $AUTO_CPU_GPU  | Out-Null }
     }
 }
-
 # ---- estado desejado -------------------------------------------------------
 # 'max' = CUSTOM 100% (o ON), 'turbo' = modo do firmware, 'auto' = curva da Acer
 $script:Desejado = 'auto'
+# Quando o hardware discorda do pedido, so reaplica depois deste instante (backoff).
+$script:ReaplicarApos = [datetime]::MinValue
 
 function Aplica($alvo) {
     $script:Desejado = $alvo
-    try { Set-Modo $alvo } catch { }
+    $script:ReaplicarApos = [datetime]::MinValue
+    try { Set-Modo $alvo } catch { $script:ReaplicarApos = (Get-Date).AddSeconds(5) }
     Atualiza
 }
 
@@ -227,7 +275,7 @@ function Atualiza {
 
     if ($null -eq $real) {
         $tray.Icon = $ICO.erro
-        $tray.Text = "Cooler: nao consegui ler o hardware"
+        $tray.Text = "Cooler: $script:ErroLeitura"
         return
     }
 
@@ -244,20 +292,31 @@ function Atualiza {
     }
 
     $ok = ($real.Cpu -eq $exp.Cpu) -and ($real.Gpu -eq $exp.Gpu)
-    if (-not $ok) {
+    if ($ok -and $alvo -eq 'max') { $ok = Test-Maximo }
+    if ((-not $ok) -and ((Get-Date) -ge $script:ReaplicarApos)) {
         # escorregou (EC resetou / outro app mexeu) -> reaplica em silencio
         try { Set-Modo $alvo } catch { }
         $real = Get-Modos
         $ok = ($null -ne $real) -and ($real.Cpu -eq $exp.Cpu) -and ($real.Gpu -eq $exp.Gpu)
+        if ($ok -and $alvo -eq 'max') { $ok = Test-Maximo }
+        # Avanca so quando tentou: atualizar a cada tick adiava para sempre.
+        $script:ReaplicarApos = (Get-Date).AddSeconds(5)
     }
 
     if (-not $ok) {
+        # Enquanto continuar divergente, so tenta de novo a cada 5s. Se o firmware
+        # esta RECUSANDO de verdade, reescrever 1x/s nao convence ninguem - so
+        # castiga o provedor WMI e some com a diferenca entre 'escorregou uma vez'
+        # e 'esta recusando ha dez minutos'. Volta pro imediato assim que der certo.
         $tray.Icon = $ICO.erro
-        $tray.Text = "Cooler: pedi $alvo, hardware ficou cpu=$($real.Cpu) gpu=$($real.Gpu)"
+        # NotifyIcon.Text estoura em 63 caracteres - mensagem curta de proposito.
+        $tray.Text = if ($null -eq $real) { "Cooler: nao consegui ler o hardware" }
+                     else { "Cooler: $alvo nao confirmado (modo ou velocidade)" }
     } else {
+        $script:ReaplicarApos = [datetime]::MinValue
         $tray.Icon = $ICO[$alvo]
         $tray.Text = switch ($alvo) {
-            'max'   { "Cooler LIGADO - CPU 100% + GPU turbo" }
+            'max'   { "Cooler LIGADO - CPU 100% + GPU 100%" }
             'turbo' { "Cooler TURBO (firmware)" }
             'auto'  { "Cooler automatico" }
         }
@@ -268,7 +327,7 @@ function Atualiza {
 # ---- menu do botao direito -------------------------------------------------
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $menuItens = @{}
-$menuItens['max']   = $menu.Items.Add("Ligado - CPU 100% + GPU turbo")
+$menuItens['max']   = $menu.Items.Add("Ligado - CPU 100% + GPU 100%")
 $menuItens['turbo'] = $menu.Items.Add("Turbo (firmware)")
 $menuItens['auto']  = $menu.Items.Add("Automatico")
 $menuItens['max'].Add_Click({   Aplica 'max' })
